@@ -5,7 +5,7 @@ import logging
 import time
 import uuid
 from datetime import datetime
-from typing import Callable, Literal, TypeVar, cast
+from typing import Callable, Literal, TypeVar, cast, overload
 from zoneinfo import ZoneInfo
 
 import requests
@@ -874,20 +874,53 @@ class HuckleberryAPI:
         _LOGGER.info("Feeding completed (total duration %ss, L:%ss R:%ss)", total_duration, left_duration,
                      right_duration)
 
+    def _parse_time(self, time_input: str | datetime | float | None) -> float:
+        """Parse time input to Unix timestamp in seconds.
+
+        Args:
+            time_input: Time as ISO string, datetime, Unix timestamp, or None for current time
+
+        Returns:
+            Unix timestamp in seconds
+        """
+        if time_input is None:
+            return time.time()
+        if isinstance(time_input, (int, float)):
+            return float(time_input)
+        if isinstance(time_input, datetime):
+            # If naive datetime, assume it's in the configured timezone
+            if time_input.tzinfo is None:
+                time_input = time_input.replace(tzinfo=self._timezone)
+            return time_input.timestamp()
+        if isinstance(time_input, str):
+            # Parse ISO format string
+            try:
+                dt = datetime.fromisoformat(time_input)
+                # If naive datetime, assume it's in the configured timezone
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=self._timezone)
+                return dt.timestamp()
+            except ValueError as e:
+                raise ValueError(f"Invalid time format: {time_input}. Use ISO format (e.g., '2024-01-15T14:30:00')") from e
+        raise TypeError(f"time_input must be str, datetime, float, or None, got {type(time_input)}")
+
     def log_bottle_feeding(
         self,
         child_uid: str,
         amount: float,
         bottle_type: BottleType = "Formula",
         units: VolumeUnits = "ml",
+        event_time: str | datetime | float | None = None,
     ) -> None:
         """Log bottle feeding as instant event.
 
         Args:
             child_uid: Child unique identifier
-            bottle_type: Type of bottle contents ("Breast Milk", "Formula", or "Mixed")
             amount: Amount fed in specified units
+            bottle_type: Type of bottle contents ("Breast Milk", "Formula", or "Mixed")
             units: Volume units ("ml" or "oz")
+            event_time: Optional time for retroactive logging. Can be ISO string,
+                       datetime, or Unix timestamp. If None, uses current time.
         """
         _LOGGER.info(
             "Logging bottle feeding for child %s: %s %s of %s",
@@ -897,7 +930,7 @@ class HuckleberryAPI:
         client = self._get_firestore_client()
         feed_ref = client.collection("feed").document(child_uid)
 
-        now_time = time.time()
+        now_time = self._parse_time(event_time)
         interval_id = f"{int(now_time * 1000)}-{uuid.uuid4().hex[:20]}"
 
         # Create interval document for bottle feeding
@@ -946,6 +979,218 @@ class HuckleberryAPI:
         _LOGGER.info(
             "Bottle feeding logged: %s %s of %s",
             amount, units, bottle_type
+        )
+
+    def log_breast_feeding(
+        self,
+        child_uid: str,
+        left_duration_minutes: float = 0.0,
+        right_duration_minutes: float = 0.0,
+        last_side: FeedSide = "right",
+        start_time: str | datetime | float | None = None,
+        end_time: str | datetime | float | None = None,
+    ) -> None:
+        """Log breast feeding as instant event (retroactive logging).
+
+        This function creates a breast feeding entry directly without using the
+        timer-based workflow. Useful for retroactive logging or importing past
+        feeding data.
+
+        Args:
+            child_uid: Child unique identifier
+            left_duration_minutes: Duration of left breast feeding in minutes
+            right_duration_minutes: Duration of right breast feeding in minutes
+            last_side: Which side finished on ("left" or "right")
+            start_time: Start time of feeding. Can be ISO string (e.g., '2024-01-15T14:30:00'),
+                       datetime, or Unix timestamp. If None, uses current time minus total duration.
+            end_time: End time of feeding. Can be ISO string, datetime, or Unix timestamp.
+                     If provided with start_time, overrides duration calculation.
+        """
+        # Convert durations to seconds
+        left_duration_sec = left_duration_minutes * 60
+        right_duration_sec = right_duration_minutes * 60
+        total_duration_sec = left_duration_sec + right_duration_sec
+
+        if total_duration_sec <= 0:
+            raise ValueError("At least one of left_duration_minutes or right_duration_minutes must be > 0")
+
+        # Calculate start time
+        if start_time is not None:
+            feed_start_time = self._parse_time(start_time)
+        elif end_time is not None:
+            # If only end_time provided, calculate start from end - duration
+            feed_end_time = self._parse_time(end_time)
+            feed_start_time = feed_end_time - total_duration_sec
+        else:
+            # Default: event just ended now
+            feed_start_time = time.time() - total_duration_sec
+
+        _LOGGER.info(
+            "Logging breast feeding for child %s: L=%s min, R=%s min, last_side=%s",
+            child_uid, left_duration_minutes, right_duration_minutes, last_side
+        )
+
+        client = self._get_firestore_client()
+        feed_ref = client.collection("feed").document(child_uid)
+
+        now_time = time.time()
+        interval_id = f"{int(now_time * 1000)}-{uuid.uuid4().hex[:20]}"
+
+        # Create interval document for breast feeding
+        feed_intervals_ref = feed_ref.collection("intervals").document(interval_id)
+
+        try:
+            feed_intervals_ref.set({
+                "mode": "breast",
+                "start": feed_start_time,
+                "lastSide": last_side,
+                "lastUpdated": now_time,
+                "leftDuration": left_duration_sec,
+                "rightDuration": right_duration_sec,
+                "offset": self._get_timezone_offset_minutes(),
+                "end_offset": self._get_timezone_offset_minutes(),
+            })
+            _LOGGER.info("Created breast feeding interval entry: %s", interval_id)
+        except Exception as err:
+            _LOGGER.error("Failed to create breast feeding interval entry: %s", err)
+            raise RuntimeError(f"Failed to log breast feeding: {err}") from err
+
+        # Update prefs.lastNursing and prefs.lastSide
+        last_nursing_data: LastNursingData = {
+            "mode": "breast",
+            "start": feed_start_time,
+            "duration": total_duration_sec,
+            "leftDuration": left_duration_sec,
+            "rightDuration": right_duration_sec,
+            "offset": self._get_timezone_offset_minutes(),
+        }
+
+        last_side_data: LastSideData = {
+            "start": feed_start_time,
+            "lastSide": last_side,
+        }
+
+        feed_ref.set({
+            "prefs": {
+                "lastNursing": last_nursing_data,
+                "lastSide": last_side_data,
+                "timestamp": {"seconds": now_time},
+                "local_timestamp": now_time,
+            }
+        }, merge=True)
+
+        _LOGGER.info(
+            "Breast feeding logged: L=%s min, R=%s min",
+            left_duration_minutes, right_duration_minutes
+        )
+
+    def log_sleep(
+        self,
+        child_uid: str,
+        duration_minutes: float | None = None,
+        start_time: str | datetime | float | None = None,
+        end_time: str | datetime | float | None = None,
+    ) -> None:
+        """Log sleep as instant event (retroactive logging).
+
+        This function creates a sleep entry directly without using the timer-based
+        workflow. Useful for retroactive logging or importing past sleep data.
+
+        You can specify the sleep period in one of these ways:
+        1. start_time + end_time: Full time range
+        2. start_time + duration_minutes: Start time with duration
+        3. end_time + duration_minutes: End time with duration (calculates start)
+        4. duration_minutes only: Assumes sleep just ended now
+
+        Args:
+            child_uid: Child unique identifier
+            duration_minutes: Duration of sleep in minutes. Required if both start_time
+                            and end_time are not provided.
+            start_time: Start time of sleep. Can be ISO string (e.g., '2024-01-15T14:30:00'),
+                       datetime, or Unix timestamp.
+            end_time: End time of sleep. Can be ISO string, datetime, or Unix timestamp.
+        """
+        # Determine duration and start time
+        if start_time is not None and end_time is not None:
+            # Both times provided - calculate duration
+            start_sec = self._parse_time(start_time)
+            end_sec = self._parse_time(end_time)
+            duration_sec = end_sec - start_sec
+            if duration_sec <= 0:
+                raise ValueError("end_time must be after start_time")
+        elif start_time is not None and duration_minutes is not None:
+            # Start time + duration
+            start_sec = self._parse_time(start_time)
+            duration_sec = duration_minutes * 60
+        elif end_time is not None and duration_minutes is not None:
+            # End time + duration - calculate start
+            end_sec = self._parse_time(end_time)
+            duration_sec = duration_minutes * 60
+            start_sec = end_sec - duration_sec
+        elif duration_minutes is not None:
+            # Only duration - assume sleep just ended
+            duration_sec = duration_minutes * 60
+            start_sec = time.time() - duration_sec
+        else:
+            raise ValueError(
+                "Must provide either: (start_time + end_time), (start_time + duration_minutes), "
+                "(end_time + duration_minutes), or duration_minutes"
+            )
+
+        if duration_sec <= 0:
+            raise ValueError("Duration must be positive")
+
+        _LOGGER.info(
+            "Logging sleep for child %s: duration=%s min, start=%s",
+            child_uid, duration_sec / 60, start_sec
+        )
+
+        client = self._get_firestore_client()
+        sleep_ref = client.collection("sleep").document(child_uid)
+
+        now_time = time.time()
+        interval_id = uuid.uuid4().hex[:16]
+
+        # Create interval document in sleep/{child_uid}/intervals
+        intervals_ref = sleep_ref.collection("intervals")
+
+        try:
+            intervals_ref.document(interval_id).set({
+                "_id": interval_id,
+                "start": start_sec,
+                "duration": int(duration_sec),
+                "offset": self._get_timezone_offset_minutes(),
+                "end_offset": self._get_timezone_offset_minutes(),
+                "details": {
+                    "startSleepCondition": {},
+                    "sleepLocations": {},
+                    "endSleepCondition": {},
+                },
+                "lastUpdated": now_time,
+            })
+            _LOGGER.info("Created sleep interval entry: %s", interval_id)
+        except Exception as err:
+            _LOGGER.error("Failed to create sleep interval entry: %s", err)
+            raise RuntimeError(f"Failed to log sleep: {err}") from err
+
+        # Update prefs.lastSleep
+        last_sleep_data: LastSleepData = {
+            "start": start_sec,
+            "duration": duration_sec,
+            "offset": self._get_timezone_offset_minutes(),
+        }
+
+        sleep_ref.set({
+            "prefs": {
+                "lastSleep": last_sleep_data,
+                "timestamp": {"seconds": now_time},
+                "local_timestamp": now_time,
+            }
+        }, merge=True)
+
+        _LOGGER.info(
+            "Sleep logged: duration=%s min",
+            duration_sec / 60
         )
 
     def _setup_listener(
@@ -1026,7 +1271,8 @@ class HuckleberryAPI:
     def log_diaper(self, child_uid: str, mode: DiaperMode,
                    pee_amount: DiaperAmount | None = None, poo_amount: DiaperAmount | None = None,
                    color: PooColor | None = None, consistency: PooConsistency | None = None,
-                   diaper_rash: bool = False, notes: str | None = None) -> None:
+                   diaper_rash: bool = False, notes: str | None = None,
+                   event_time: str | datetime | float | None = None) -> None:
         """
         Log a diaper change.
 
@@ -1039,13 +1285,15 @@ class HuckleberryAPI:
             consistency: Poo consistency - 'solid', 'loose', 'runny', 'mucousy', 'hard', 'pebbles', 'diarrhea'
             diaper_rash: Whether baby has diaper rash
             notes: Optional notes about this diaper change
+            event_time: Optional time for retroactive logging. Can be ISO string,
+                       datetime, or Unix timestamp. If None, uses current time.
         """
         _LOGGER.info("Logging diaper change for child %s: mode=%s", child_uid, mode)
 
         client = self._get_firestore_client()
         diaper_ref = client.collection("diaper").document(child_uid)
 
-        current_time = time.time()
+        current_time = self._parse_time(event_time)
 
         # Create interval ID (timestamp in ms + random suffix)
         interval_timestamp_ms = int(current_time * 1000)
@@ -1109,7 +1357,8 @@ class HuckleberryAPI:
         _LOGGER.info("Diaper change logged successfully")
 
     def log_growth(self, child_uid: str, weight: float | None = None, height: float | None = None,
-                   head: float | None = None, units: MeasurementUnits = "metric") -> None:
+                   head: float | None = None, units: MeasurementUnits = "metric",
+                   event_time: str | datetime | float | None = None) -> None:
         """
         Log growth measurements (weight, height, head circumference).
 
@@ -1119,6 +1368,8 @@ class HuckleberryAPI:
             height: Height measurement (cm for metric, inches for imperial)
             head: Head circumference (cm for metric, inches for imperial)
             units: 'metric' or 'imperial'
+            event_time: Optional time for retroactive logging. Can be ISO string,
+                       datetime, or Unix timestamp. If None, uses current time.
         """
         _LOGGER.info("Logging growth data for child %s", child_uid)
 
@@ -1128,7 +1379,7 @@ class HuckleberryAPI:
         client = self._get_firestore_client()
         health_ref = client.collection("health").document(child_uid)
 
-        current_time = time.time()
+        current_time = self._parse_time(event_time)
 
         # Create interval ID (timestamp in ms + random suffix)
         interval_timestamp_ms = int(current_time * 1000)
